@@ -12,6 +12,12 @@
   repository. A finished task disappears when end-task.ps1 removes its
   worktree.
 
+  Work you keep to yourself stays off the Hub: list it in reporter.json as
+  "privateBranches" (patterns, * for any run of characters) and
+  "privatePaths" (files or folders). A worktree, or the checkout itself, on a
+  matching branch or holding one of the paths is not sent, nor are its
+  Claude sessions.
+
   It needs a "report" token from the Hub (Settings), which can only send these
   reports and reads nothing. The token is kept in your own settings folder,
   never in a repository.
@@ -58,7 +64,7 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$Version = '9'
+$Version = '10'
 $TaskName = 'Aurora Hub reporter'
 $ServiceName = 'aurora-hub-reporter'
 
@@ -334,6 +340,42 @@ function Test-Checkout([string]$Path, [string]$Slug) {
   return $false
 }
 
+# A branch name against one of the privateBranches patterns: * stands for any
+# run of characters (/ included), ? for one, and the rest is taken as it is,
+# case counting, as git names branches. Done by hand, not with -like, so the
+# desktop app reads the same patterns the same way.
+function Test-BranchPattern([string]$Branch, [string]$Pattern) {
+  $regex = '^' + ([regex]::Escape($Pattern) -replace '\\\*', '.*' -replace '\\\?', '.') + '$'
+  return [regex]::IsMatch($Branch, $regex)
+}
+
+# Work its person keeps off the Hub (reporter.json's privateBranches and
+# privatePaths): a checkout or worktree on a matching branch, or holding one of
+# the paths, a file or a folder, committed or not. Looked up on disk, without
+# starting git: the hook asks it at every event.
+function Test-Private($Config, [string]$Path, [string]$Branch) {
+  if (-not $Config -or -not $Path) { return $false }
+  if ($Branch) {
+    foreach ($p in @($Config.privateBranches)) {
+      if ($p -and (Test-BranchPattern $Branch ([string]$p))) { return $true }
+    }
+  }
+  foreach ($p in @($Config.privatePaths)) {
+    if ($p -and (Test-Path -LiteralPath (Join-Path $Path ([string]$p)))) { return $true }
+  }
+  return $false
+}
+
+# The branch a git folder's HEAD names (null when detached), read from the
+# file rather than by starting git, for the hook's sake.
+function Get-HeadBranch([string]$GitDir) {
+  $file = Join-Path $GitDir 'HEAD'
+  if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
+  $line = [string](Get-Content -LiteralPath $file -TotalCount 1)
+  if ($line -match '^ref:\s*refs/heads/(.+)$') { return $Matches[1].Trim() }
+  return $null
+}
+
 function Get-Report($Config) {
   # Nothing from a checkout of anything but the Hub's repository.
   $slug = Get-ExpectedRepo $Config
@@ -348,6 +390,7 @@ function Get-Report($Config) {
     # A worktree on no branch (a release build, a detached checkout) is not a task.
     if (-not $w.Branch) { continue }
     if (-not (Test-Path -LiteralPath $w.Path)) { continue }
+    if (Test-Private $Config $w.Path $w.Branch) { continue }
     [void]$tasks.Add((Get-TaskInfo $w $base))
   }
   $sessions = Get-Sessions
@@ -364,7 +407,8 @@ function Get-Report($Config) {
       $last
     } | Select-Object -First $MaxTasks)
   $main = @()
-  if ($sessions.ContainsKey('')) { $main = @($sessions['']) }
+  $mainPrivate = Test-Private $Config $Config.repo (Get-HeadBranch (Join-Path $Config.repo '.git'))
+  if ($sessions.ContainsKey('') -and -not $mainPrivate) { $main = @($sessions['']) }
   return [ordered]@{ machine = $Config.machine; version = $Version; tasks = $sorted; sessions = $main }
 }
 
@@ -606,13 +650,16 @@ function Find-Place([string]$Cwd, $Config) {
       # A worktree: its .git file points into the checkout's .git/worktrees.
       $line = (Get-Content -LiteralPath $git -TotalCount 1) -replace '^gitdir:\s*', ''
       $target = [IO.Path]::GetFullPath($(if ([IO.Path]::IsPathRooted($line)) { $line } else { Join-Path $dir $line }))
-      if ($target.StartsWith($repoGit, [StringComparison]::OrdinalIgnoreCase)) { return (Split-Path $dir -Leaf) }
-      return $null
+      if (-not $target.StartsWith($repoGit, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+      # Private work is no place: its sessions are neither kept nor sent.
+      if (Test-Private $Config $dir (Get-HeadBranch $target)) { return $null }
+      return (Split-Path $dir -Leaf)
     }
     if (Test-Path -LiteralPath $git) {
       $here = [IO.Path]::GetFullPath($dir).TrimEnd('\', '/')
-      if ($here.Equals($repo, [StringComparison]::OrdinalIgnoreCase)) { return '' }
-      return $null
+      if (-not $here.Equals($repo, [StringComparison]::OrdinalIgnoreCase)) { return $null }
+      if (Test-Private $Config $repo (Get-HeadBranch $repoGit)) { return $null }
+      return ''
     }
     $parent = Split-Path $dir -Parent
     if (-not $parent -or $parent -eq $dir) { break }
@@ -761,6 +808,10 @@ if ($Setup) {
   if (-not $token -and $old) { $token = $old.token }
 
   $config = [ordered]@{ hub = $Hub; repo = $repo; machine = $machine; token = $token; base = 'origin/main' }
+  # The private work listed by hand stays listed, and off the first report too.
+  foreach ($k in @('privateBranches', 'privatePaths')) {
+    if ($old -and $old.$k) { $config[$k] = @($old.$k) }
+  }
   $slug = Get-ExpectedRepo $config
   if (-not (Test-Checkout $repo $slug)) {
     Write-Host "$repo is not a clone of $slug (none of its remotes is github.com/$slug)."
