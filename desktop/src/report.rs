@@ -59,6 +59,8 @@ pub fn build(config: &Config, paths: &Paths, slug: &str, now: DateTime<Utc>) -> 
         .iter()
         // A worktree on no branch (a release build, a detached checkout) is not a task.
         .filter(|w| w.branch.is_some() && w.path.exists())
+        // Nor is work its person keeps off the Hub.
+        .filter(|w| !config.is_private(&w.path, w.branch.as_deref()))
         .map(|w| git::task_info(w, config.base(), &paths.agent_dir()))
         .collect();
     let mut by_place = sessions::by_place(&sessions::read(&paths.session_dir(), now));
@@ -78,11 +80,14 @@ pub fn build(config: &Config, paths: &Paths, slug: &str, now: DateTime<Utc>) -> 
             left -= p.len();
         }
     }
+    // The checkout's own sessions, unless it is private too.
+    let main = by_place.remove("").unwrap_or_default();
+    let main_private = config.is_private(repo, git::head_branch(&repo.join(".git")).as_deref());
     Report {
         machine: config.machine.clone(),
         version: VERSION.to_string(),
         tasks,
-        sessions: by_place.remove("").unwrap_or_default(),
+        sessions: if main_private { Vec::new() } else { main },
         hook: crate::hook::state(&crate::hook::claude_settings_file()),
         rules_behind: git::rules_behind(repo, config.base()),
     }
@@ -218,5 +223,24 @@ mod tests {
 
         let other = build(&config, &paths, "someone/else", now);
         assert!(other.tasks.is_empty() && other.sessions.is_empty());
+
+        // Private work: neither the task nor its sessions, nor the checkout's.
+        let private = Config {
+            private_branches: vec!["feat/chat-*".into(), "main".into()],
+            ..config.clone()
+        };
+        let report = build(&private, &paths, "Aurora-Viewer/Aurora-Viewer", now);
+        let names: Vec<&str> = report.tasks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["avatar-gaze"]);
+        assert!(report.sessions.is_empty());
+        std::fs::write(dir.path().join("work/avatar-gaze/NOTES.md"), "").unwrap();
+        let private = Config {
+            private_paths: vec!["NOTES.md".into()],
+            ..config.clone()
+        };
+        let report = build(&private, &paths, "Aurora-Viewer/Aurora-Viewer", now);
+        let names: Vec<&str> = report.tasks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["chat-fix"]);
+        assert_eq!(report.sessions.len(), 1);
     }
 }

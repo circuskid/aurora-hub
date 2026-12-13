@@ -48,6 +48,14 @@ pub struct Config {
     /// (crate::terminal); absent: a terminal window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_starts_in: Option<String>,
+    /// Branches whose work stays off the Hub: patterns, `*` any run of
+    /// characters (`/` included), `?` one (crate::git::branch_matches).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_branches: Vec<String>,
+    /// Files or folders that keep a worktree (or the checkout) holding one
+    /// off the Hub, committed or not.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_paths: Vec<String>,
     /// Saved from the app's settings window: until then the settings are the
     /// script's, and the app does not report (both would send for this PC).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -94,6 +102,20 @@ impl Config {
 
     pub fn is_set_up(&self) -> bool {
         !self.hub.is_empty() && !self.repo.is_empty() && !self.machine.is_empty()
+    }
+
+    /// Work its person keeps off the Hub, as hub-reporter.ps1's Test-Private
+    /// reads it: a folder on a matching branch, or holding one of the paths.
+    /// Looked up on disk, without starting git: the hook asks it at every event.
+    pub fn is_private(&self, dir: &Path, branch: Option<&str>) -> bool {
+        branch.is_some_and(|b| {
+            self.private_branches
+                .iter()
+                .any(|p| !p.is_empty() && crate::git::branch_matches(b, p))
+        }) || self
+            .private_paths
+            .iter()
+            .any(|p| !p.is_empty() && dir.join(p).exists())
     }
 
     /// Set up from the app, so the app reports.
@@ -246,6 +268,50 @@ mod tests {
         assert_eq!(c.token.as_deref(), Some("t"));
         assert_eq!(c.slug(), "Aurora-Viewer/Aurora-Viewer");
         assert!(c.is_set_up());
+    }
+
+    #[test]
+    fn reads_and_keeps_the_private_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = Paths::new(dir.path().to_path_buf());
+        fs::write(
+            paths.config_file(),
+            "{\"repo\":\"/src/aurora\",\"privateBranches\":[\"notes/*\"],\"privatePaths\":[\"NOTES.md\"]}",
+        )
+        .unwrap();
+        let c = load(&paths);
+        assert_eq!(c.private_branches, ["notes/*"]);
+        assert_eq!(c.private_paths, ["NOTES.md"]);
+        save(&paths, &c).unwrap();
+        assert_eq!(load(&paths), c);
+        // None listed: nothing written.
+        save(&paths, &Config::default()).unwrap();
+        assert!(
+            !fs::read_to_string(paths.config_file())
+                .unwrap()
+                .contains("private")
+        );
+    }
+
+    #[test]
+    fn private_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::write(d.join("MINE.md"), "").unwrap();
+        let c = |branches: &[&str], paths: &[&str]| Config {
+            private_branches: branches.iter().map(|s| s.to_string()).collect(),
+            private_paths: paths.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        };
+        let branch = Some("feat/chat-fix");
+        assert!(!c(&[], &[]).is_private(d, branch));
+        assert!(!c(&["notes/*"], &[]).is_private(d, branch));
+        assert!(c(&["notes/*", "feat/*"], &[]).is_private(d, branch));
+        assert!(!c(&["feat/*"], &[]).is_private(d, None));
+        assert!(!c(&[], &["NOTES.md"]).is_private(d, branch));
+        assert!(c(&[], &["MINE.md"]).is_private(d, branch));
+        assert!(c(&[], &["src"]).is_private(d, None));
     }
 
     #[test]

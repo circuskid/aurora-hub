@@ -1268,6 +1268,9 @@ async fn save_setup(
         machine: machine.clone(),
         base: old.base.clone(),
         github_repo: Some(slug.clone()),
+        // Listed by hand in reporter.json: kept, and off this first report too.
+        private_branches: old.private_branches.clone(),
+        private_paths: old.private_paths.clone(),
         token: None,
         notify_after_seconds: Some(input.notify_after_seconds),
         brief: (!input.brief).then_some(false),

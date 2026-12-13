@@ -44,6 +44,29 @@ pub fn resolve_repo(path: &Path) -> Option<PathBuf> {
     Path::new(common.trim()).parent().map(Path::to_path_buf)
 }
 
+/// A branch name against one of `privateBranches`' patterns: `*` stands for
+/// any run of characters (`/` included), `?` for one, and the rest is taken
+/// as it is, case counting, as git names branches. hub-reporter.ps1's
+/// Test-BranchPattern reads them the same way.
+pub fn branch_matches(branch: &str, pattern: &str) -> bool {
+    let re = regex::escape(pattern)
+        .replace(r"\*", ".*")
+        .replace(r"\?", ".");
+    regex::Regex::new(&format!("^(?:{re})$")).is_ok_and(|r| r.is_match(branch))
+}
+
+/// The branch a git folder's HEAD names (None when detached), read from the
+/// file rather than by starting git, for the hook's sake.
+pub fn head_branch(git_dir: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(git_dir.join("HEAD")).ok()?;
+    let line = text.lines().next()?;
+    let branch = line
+        .strip_prefix("ref:")?
+        .trim()
+        .strip_prefix("refs/heads/")?;
+    Some(branch.trim().to_string())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Worktree {
     pub path: PathBuf,
@@ -314,6 +337,38 @@ pub fn modified(path: &Path) -> Option<DateTime<Utc>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn branch_patterns() {
+        for (branch, pattern, matches) in [
+            ("notes/chat", "notes/*", true),
+            ("notes/deep/chat", "notes/*", true),
+            ("mine", "mine", true),
+            ("v1", "v?", true),
+            ("feat/notes/chat", "notes/*", false),
+            ("Notes/chat", "notes/*", false),
+            ("mine-too", "mine", false),
+            ("v1x2", "v1.2", false),
+            ("v12", "v?", false),
+        ] {
+            assert_eq!(
+                branch_matches(branch, pattern),
+                matches,
+                "{branch} against {pattern}"
+            );
+        }
+    }
+
+    #[test]
+    fn head_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        assert_eq!(head_branch(d), None);
+        std::fs::write(d.join("HEAD"), "ref: refs/heads/notes/chat\n").unwrap();
+        assert_eq!(head_branch(d).as_deref(), Some("notes/chat"));
+        std::fs::write(d.join("HEAD"), "0123456789abcdef0123456789abcdef01234567\n").unwrap();
+        assert_eq!(head_branch(d), None);
+    }
 
     #[test]
     fn worktrees_skip_the_main_checkout() {

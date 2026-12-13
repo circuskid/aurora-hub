@@ -356,14 +356,21 @@ pub fn find_place(cwd: &Path, config: &Config) -> Option<String> {
             } else {
                 d.join(line)
             };
-            let target = key(&target);
-            if target == repo_git || target.starts_with(&format!("{repo_git}/")) {
-                return d.file_name().map(|n| n.to_string_lossy().into_owned());
+            let target_key = key(&target);
+            if target_key != repo_git && !target_key.starts_with(&format!("{repo_git}/")) {
+                return None;
             }
-            return None;
+            // Private work is no place: its sessions are neither kept nor sent.
+            if config.is_private(d, crate::git::head_branch(&target).as_deref()) {
+                return None;
+            }
+            return d.file_name().map(|n| n.to_string_lossy().into_owned());
         }
         if git.exists() {
-            return (key(d) == repo).then(String::new);
+            if key(d) != repo || config.is_private(d, crate::git::head_branch(&git).as_deref()) {
+                return None;
+            }
+            return Some(String::new());
         }
         dir = d.parent();
     }
@@ -698,6 +705,37 @@ mod tests {
             find_place(&d.join("work/avatar-gaze"), &loose).as_deref(),
             Some("avatar-gaze")
         );
+    }
+
+    #[test]
+    fn private_work_is_no_place() {
+        let (dir, _, config) = setup();
+        let d = dir.path();
+        fs::write(d.join("aurora/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(
+            d.join("aurora/.git/worktrees/avatar-gaze/HEAD"),
+            "ref: refs/heads/notes/avatar-gaze\n",
+        )
+        .unwrap();
+        let with = |branches: &[&str], paths: &[&str]| Config {
+            private_branches: branches.iter().map(|s| s.to_string()).collect(),
+            private_paths: paths.iter().map(|s| s.to_string()).collect(),
+            ..config.clone()
+        };
+        let tree = d.join("work/avatar-gaze/src");
+        let main = d.join("aurora");
+        assert_eq!(
+            find_place(&tree, &with(&["feat/*"], &[])).as_deref(),
+            Some("avatar-gaze")
+        );
+        assert_eq!(find_place(&tree, &with(&["notes/*"], &[])), None);
+        assert_eq!(
+            find_place(&main, &with(&["notes/*"], &[])).as_deref(),
+            Some("")
+        );
+        assert_eq!(find_place(&main, &with(&["main"], &[])), None);
+        assert_eq!(find_place(&tree, &with(&[], &["src"])), None);
+        assert_eq!(find_place(&main, &with(&[], &["src"])).as_deref(), Some(""));
     }
 
     #[test]
